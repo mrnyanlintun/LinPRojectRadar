@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Neon Hands</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #05060a; color: #fff;
+    font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  video, canvas { position: fixed; inset: 0; width: 100%; height: 100%; }
+  video { object-fit: cover; transform: scaleX(-1); filter: brightness(.55) saturate(.8); }
+  /* The canvas is mirrored in code, not CSS. Screen keeps the glow additive over the video too. */
+  canvas { mix-blend-mode: screen; pointer-events: none; }
+  #hud { position: fixed; top: 16px; left: 16px; margin: 0; padding: 10px 14px; border-radius: 8px;
+    background: rgba(5, 6, 10, .65); border: 1px solid rgba(255, 255, 255, .15);
+    display: grid; grid-template-columns: auto auto; gap: 0 16px; }
+  #hud dt { opacity: .65; }
+  #hud dd { margin: 0; font-variant-numeric: tabular-nums; }
+  #msg { position: fixed; inset: 0; display: grid; place-content: center; justify-items: center;
+    padding: 24px; text-align: center; background: rgba(5, 6, 10, .8); }
+  #msg[hidden] { display: none; }
+  #msg h1 { font-size: 20px; margin: 0 0 8px; }
+  #msg p { max-width: 52ch; margin: 0 0 16px; }
+  #msg.error h1 { color: #ff6b81; }
+  button { font: inherit; color: #05060a; background: #fff; border: 0; border-radius: 6px; padding: 8px 20px; cursor: pointer; }
+</style>
+</head>
+<body>
+<video id="video" autoplay playsinline muted></video>
+<canvas id="canvas"></canvas>
+<dl id="hud">
+  <dt>Hands</dt><dd id="hHands">0</dd>
+  <dt>FPS</dt><dd id="hFps">–</dd>
+  <dt>Gesture</dt><dd id="hGesture">–</dd>
+  <dt>Spread</dt><dd id="hSpread">–</dd>
+</dl>
+<div id="msg" role="alert"><h1 id="msgTitle">Starting…</h1><p id="msgBody"></p><button id="retry" hidden>Try again</button></div>
+
+<script type="module">
+const VERSION = '1.5.0';
+const CDN = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VERSION}`;
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+
+const $ = id => document.getElementById(id);
+const video = $('video'), canvas = $('canvas'), ctx = canvas.getContext('2d');
+
+const TIPS = [4, 8, 12, 16, 20];
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+  [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+
+// Five colours per gesture, thumb to pinky.
+// rate: particles per fingertip per second. life: seconds. drag: velocity lost per second.
+const MODES = {
+  neutral: { colors: ['#ff4d6d', '#ffd166', '#06d6a0', '#4cc9f0', '#b388ff'], rate: 25, speed: 40,  life: 1.0, size: 7,  gravity: -20, drag: 1.0, pull: 0 },
+  open:    { colors: ['#00f5d4', '#00bbf9', '#4d7cff', '#9b5de5', '#f15bb5'], rate: 70, speed: 190, life: 1.3, size: 8,  gravity: -90, drag: 1.4, pull: 0 },
+  pinch:   { colors: ['#ff00c8', '#ff4df0', '#c840ff', '#8a5cff', '#ff7ab8'], rate: 55, speed: 90,  life: 1.6, size: 6,  gravity: 0,   drag: 1.6, pull: 900 },
+  fist:    { colors: ['#ff2200', '#ff5a00', '#ff8c00', '#ffb700', '#ffe14d'], rate: 60, speed: 320, life: 0.8, size: 10, gravity: 900, drag: 0.6, pull: 0 },
+};
+const LABEL = { neutral: 'none', open: 'open hand', pinch: 'pinch', fist: 'fist' };
+
+// ---------- messages ----------
+function show(title, body = '', error = false) {
+  $('msg').hidden = false;
+  $('msg').className = error ? 'error' : '';
+  $('msgTitle').textContent = title;
+  $('msgBody').textContent = body;
+  $('retry').hidden = !error;
+}
+$('retry').onclick = () => location.reload();
+
+function cameraError(e) {
+  const text = {
+    InsecureContext: ['Camera needs a secure page', 'Open this page on http://localhost or over https. Browsers disable the camera everywhere else.'],
+    NotAllowedError: ['Camera blocked', 'Allow the camera from the icon in the address bar, then try again. If it is already allowed there, check the camera privacy settings of your operating system.'],
+    NotFoundError: ['No camera found', 'Connect a camera, then try again.'],
+    NotReadableError: ['Camera unavailable', 'Another app may be using it. Close that app, then try again.'],
+    Ended: ['Camera stopped', 'It was unplugged or its permission was removed. Reconnect it, then try again.'],
+  }[e.name] || ['Camera failed', `${e.name}: ${e.message}`];
+  show(...text, true);
+}
+
+// ---------- smoothing: One Euro filter (steady when still, responsive when moving) ----------
+const alpha = (cutoff, dt) => 1 / (1 + 1 / (2 * Math.PI * cutoff * dt));
+class Smoother {
+  constructor(minCutoff, beta) { this.min = minCutoff; this.beta = beta; this.x = null; }
+  next(points, dt) {
+    const raw = points.flatMap(p => [p.x, p.y, p.z]);
+    if (!this.x) { this.x = raw; this.v = raw.map(() => 0); }
+    else {
+      const av = alpha(1, dt);
+      for (let i = 0; i < raw.length; i++) {
+        this.v[i] += av * ((raw[i] - this.x[i]) / dt - this.v[i]);
+        this.x[i] += alpha(this.min + this.beta * Math.abs(this.v[i]), dt) * (raw[i] - this.x[i]);
+      }
+    }
+    return points.map((_, i) => ({ x: this.x[i * 3], y: this.x[i * 3 + 1], z: this.x[i * 3 + 2] }));
+  }
+}
+
+// ---------- gestures: 3D world landmarks, every distance divided by palm size ----------
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+const clamp01 = v => Math.max(0, Math.min(1, v));
+
+function measure(w, current) {
+  const palm = dist(w[0], w[9]) || 1e-6;
+  const d = (a, b) => dist(w[a], w[b]) / palm;
+  // How far each fingertip reaches past its middle joint, from the wrist. Negative means curled.
+  const reach = [[8, 6], [12, 10], [16, 14], [20, 18]].map(([tip, pip]) => d(tip, 0) - d(pip, 0));
+  const curled = reach.filter(r => r < 0.05).length;
+  const extended = reach.filter(r => r > 0.2).length;
+  const pinchGap = d(4, 8);
+  const gaps = (d(4, 8) + d(8, 12) + d(12, 16) + d(16, 20)) / 4;
+
+  // Fist first: a closed thumb also sits near the index tip. Pinch releases later than it engages.
+  let gesture = 'neutral';
+  if (curled === 4) gesture = 'fist';
+  else if (pinchGap < (current === 'pinch' ? 0.42 : 0.28)) gesture = 'pinch';
+  else if (extended === 4) gesture = 'open';
+  return { gesture, spread: clamp01((gaps - 0.2) / 0.5) };
+}
+
+// ---------- hand tracks: keep each filter on the same physical hand ----------
+const HOLD_MS = 200;      // ride out short detection dropouts
+const CONFIRM_MS = 90;    // a gesture must persist this long before it switches
+let tracks = [];
+
+function updateTracks(result, now) {
+  const found = result.landmarks.map((lm, i) => ({ lm, world: result.worldLandmarks[i] }));
+  const gap = (t, f) => Math.hypot(t.raw.x - f.lm[9].x, t.raw.y - f.lm[9].y);
+  const pairs = tracks.flatMap(t => found.map(f => ({ t, f, d: gap(t, f) }))).sort((a, b) => a.d - b.d);
+  const used = new Set();
+  for (const { t, f, d } of pairs) {
+    if (d > 0.35 || used.has(t) || used.has(f)) continue;
+    used.add(t).add(f);
+    feed(t, f, now);
+  }
+  tracks = tracks.filter(t => now - t.seen < HOLD_MS);
+  for (const f of found) {
+    if (used.has(f)) continue;
+    if (tracks.length === 2) tracks.splice(tracks[0].seen <= tracks[1].seen ? 0 : 1, 1);
+    const t = { screen: new Smoother(1.5, 8), metric: new Smoother(1.5, 30), gesture: 'neutral',
+      pending: 'neutral', since: now, spread: 0, seen: now - 33, emit: 0 };
+    feed(t, f, now);
+    tracks.push(t);
+  }
+}
+
+function feed(t, f, now) {
+  const dt = Math.max(0.001, (now - t.seen) / 1000);
+  t.seen = now;
+  t.raw = f.lm[9];
+  t.lm = t.screen.next(f.lm, dt);
+  const m = measure(t.metric.next(f.world, dt), t.gesture);
+  t.spread += (m.spread - t.spread) * 0.3;
+  if (m.gesture !== t.pending) { t.pending = m.gesture; t.since = now; }
+  if (t.pending !== t.gesture && now - t.since >= CONFIRM_MS) t.gesture = t.pending;
+}
+
+// ---------- drawing ----------
+let W = 0, H = 0;
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+addEventListener('resize', resize);
+resize();
+
+// Normalised video coordinates to mirrored screen pixels, matching object-fit: cover.
+function toScreen(p) {
+  const s = Math.max(W / video.videoWidth, H / video.videoHeight);
+  const w = video.videoWidth * s, h = video.videoHeight * s;
+  return { x: W - ((W - w) / 2 + p.x * w), y: (H - h) / 2 + p.y * h };
+}
+
+function drawSkeleton(pts) {
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.strokeStyle = 'rgba(255,255,255,.85)';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  for (const [a, b] of BONES) { ctx.moveTo(pts[a].x, pts[a].y); ctx.lineTo(pts[b].x, pts[b].y); }
+  ctx.stroke();
+}
+
+function drawBeam(a, b, colorA, colorB, now, finger) {
+  const g = ctx.createLinearGradient(a.x, a.y, b.x, b.y);
+  g.addColorStop(0, colorA); g.addColorStop(1, colorB);
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.lineCap = 'round';
+  const pulse = 1 + 0.15 * Math.sin(now / 180 + finger * 1.3);
+  const line = (width, opacity, style) => {
+    ctx.globalAlpha = opacity; ctx.lineWidth = width; ctx.strokeStyle = style;
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  };
+  line(22 * pulse, 0.10, g);
+  line(12 * pulse, 0.20, g);
+  line(5, 0.65, g);
+  line(1.5, 0.7, '#fff');
+  ctx.globalAlpha = 1;
+}
+
+const sprites = new Map();
+function sprite(color) {
+  if (!sprites.has(color)) {
+    const c = document.createElement('canvas');
+    c.width = c.height = 32;
+    const s = c.getContext('2d'), g = s.createRadialGradient(16, 16, 0, 16, 16, 16);
+    g.addColorStop(0, '#fff'); g.addColorStop(0.25, color); g.addColorStop(1, color + '00');
+    s.fillStyle = g; s.fillRect(0, 0, 32, 32);
+    sprites.set(color, c);
+  }
+  return sprites.get(color);
+}
+
+// ---------- particles ----------
+const MAX_PARTICLES = 1500;
+let particles = [];
+
+function emit(t, pts, dt) {
+  const mode = MODES[t.gesture];
+  t.emit += mode.rate * dt;
+  const n = Math.floor(t.emit);
+  t.emit -= n;
+  for (let f = 0; f < 5; f++) for (let k = 0; k < n && particles.length < MAX_PARTICLES; k++) {
+    const tip = pts[TIPS[f]], base = pts[9];
+    // Open hand: spray along the finger. Every other gesture: all directions.
+    const angle = t.gesture === 'open'
+      ? Math.atan2(tip.y - base.y, tip.x - base.x) + (Math.random() - 0.5) * 0.7
+      : Math.random() * Math.PI * 2;
+    const v = mode.speed * (0.4 + Math.random() * 0.6);
+    particles.push({ x: tip.x, y: tip.y, vx: Math.cos(angle) * v, vy: Math.sin(angle) * v,
+      age: 0, mode, img: sprite(mode.colors[f]), owner: t });
+  }
+}
+
+function drawParticles(dt) {
+  ctx.globalCompositeOperation = 'lighter';
+  particles = particles.filter(p => (p.age += dt) < p.mode.life);
+  for (const p of particles) {
+    const m = p.mode;
+    if (m.pull && p.owner.pinchPoint) {   // pinch: swirl into the point between thumb and index
+      const dx = p.owner.pinchPoint.x - p.x, dy = p.owner.pinchPoint.y - p.y, r = Math.hypot(dx, dy) + 20;
+      p.vx += (dx - dy * 0.8) / r * m.pull * dt;
+      p.vy += (dy + dx * 0.8) / r * m.pull * dt;
+    }
+    p.vy += m.gravity * dt;
+    const keep = Math.exp(-m.drag * dt);
+    p.vx *= keep; p.vy *= keep;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    const left = 1 - p.age / m.life, size = m.size * (0.5 + left) * 2;
+    ctx.globalAlpha = left;
+    ctx.drawImage(p.img, p.x - size / 2, p.y - size / 2, size, size);
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ---------- main loop ----------
+let landmarker, running = false, lastVideoTime = -1, lastFrame = 0, detected = 0;
+let frames = 0, detections = 0, fpsAt = 0;
+
+function frame(now) {
+  if (!running) return;
+  const dt = Math.min(0.05, (now - lastFrame) / 1000);
+  lastFrame = now;
+
+  if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    try {
+      const result = landmarker.detectForVideo(video, now);
+      detected = result.landmarks.length;
+      updateTracks(result, now);
+      detections++;
+    } catch (e) {
+      console.error(e);
+      return fail('Hand tracking stopped', e.message);
+    }
+  }
+
+  ctx.clearRect(0, 0, W, H);
+  const hands = tracks.map(t => ({ t, pts: t.lm.map(toScreen) }))
+    .sort((a, b) => a.pts[9].x - b.pts[9].x);   // left to right on screen
+  for (const { t, pts } of hands) {
+    t.pinchPoint = { x: (pts[4].x + pts[8].x) / 2, y: (pts[4].y + pts[8].y) / 2 };
+    drawSkeleton(pts);
+  }
+  if (hands.length === 2) {
+    const [a, b] = hands;
+    TIPS.forEach((tip, f) => drawBeam(a.pts[tip], b.pts[tip],
+      MODES[a.t.gesture].colors[f], MODES[b.t.gesture].colors[f], now, f));
+    emit(a.t, a.pts, dt);
+    emit(b.t, b.pts, dt);
+  }
+  drawParticles(dt);
+
+  frames++;
+  if (now - fpsAt >= 500) {
+    const rate = n => Math.round(n * 1000 / (now - fpsAt));
+    $('hFps').textContent = `${rate(frames)} (tracking ${rate(detections)})`;
+    frames = detections = 0; fpsAt = now;
+  }
+  $('hHands').textContent = detected;
+  $('hGesture').textContent = hands.map(h => LABEL[h.t.gesture]).join(' | ') || '–';
+  $('hSpread').textContent = hands.map(h => `${Math.round(h.t.spread * 100)}%`).join(' | ') || '–';
+  requestAnimationFrame(frame);
+}
+
+function fail(title, body) {
+  running = false;
+  show(title, body, true);
+}
+
+// ---------- startup ----------
+async function openCamera() {
+  if (!navigator.mediaDevices?.getUserMedia) throw Object.assign(new Error(), { name: 'InsecureContext' });
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: false, video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 } } });
+  stream.getVideoTracks()[0].addEventListener('ended', () => { running = false; cameraError({ name: 'Ended' }); });
+  video.srcObject = stream;
+  await video.play();
+}
+
+async function loadModel() {
+  const { FilesetResolver, HandLandmarker } = await import(`${CDN}/vision_bundle.mjs`);
+  const files = await FilesetResolver.forVisionTasks(`${CDN}/wasm`);
+  return HandLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: MODEL, delegate: 'GPU' },
+    runningMode: 'VIDEO', numHands: 2,
+  });
+}
+
+show('Starting…', 'Allow camera access when your browser asks.');
+const model = loadModel();
+model.catch(() => {});   // reported below, after the camera
+try {
+  await openCamera();
+  try {
+    show('Loading hand tracking…');
+    landmarker = await model;
+    $('msg').hidden = true;
+    running = true;
+    lastFrame = fpsAt = performance.now();
+    requestAnimationFrame(frame);
+  } catch (e) {
+    console.error(e);
+    fail('Hand tracking failed to load', `Check your connection and that WebGL is enabled. ${e?.message || e}`);
+  }
+} catch (e) {
+  console.error(e);
+  cameraError(e);
+}
+</script>
+</body>
+</html>
